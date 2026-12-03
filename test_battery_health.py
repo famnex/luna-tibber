@@ -149,6 +149,40 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]['source'], 'power')
 
+    def test_throughput_survives_restart_and_reports_counter_drop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            config = dict(DEFAULT, expected_serial='unit')
+            journal = Journal(folder)
+            health = BatteryHealth(folder)
+            self.assertIsNone(health.summary(config)['throughput'])
+
+            def record(minutes, data):
+                stamp = datetime.fromtimestamp(1800000000 + minutes * 60, timezone.utc).isoformat()
+                journal.record(config, dict(data, time=stamp, event='snapshot'))
+
+            record(0, sample(50, discharge=5000, charge=5500))
+            health.update(journal, config)
+            counters = BatteryHealth(folder).summary(config)['throughput']
+            self.assertEqual((counters['equivalent_cycles'], counters['charge_kwh']), (500, 5500))
+            self.assertEqual(health.summary(dict(config, soh_nominal_kwh=20))['throughput']['equivalent_cycles'], 250)
+            self.assertIsNone(health.summary(dict(config, expected_serial='other'))['throughput'])
+
+            # Simulate an existing install with a processed journal and no saved counter snapshot.
+            with health.connect() as db:
+                db.execute("DELETE FROM state WHERE key LIKE 'energy:%'")
+            health.update(journal, config)
+            self.assertEqual(health.summary(config)['throughput'], counters)
+
+            record(5, sample(50))
+            health.update(journal, config)
+            self.assertEqual(health.summary(config)['throughput'], counters)
+            record(10, sample(48, discharge=3, charge=10))
+            health.update(journal, config)
+            counters = health.summary(config)['throughput']
+            self.assertEqual(counters['equivalent_cycles'], .3)
+            self.assertTrue(counters['reset_detected'])
+
     def test_warning_is_persistent_and_retries_when_push_unavailable(self):
         from battery_health import device_key
         import json

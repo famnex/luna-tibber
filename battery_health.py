@@ -43,6 +43,19 @@ def device_key(serial):
     return hashlib.sha256(serial.encode()).hexdigest() if serial else ''
 
 
+def energy_totals(data, stamp, previous=None):
+    counters = data.get('battery_health') or {}
+    charge, discharge = (counters.get(key) for key in ('charge_kwh', 'discharge_kwh'))
+    if not all(finite(value, 0, 42949672) for value in (charge, discharge)):
+        return previous
+    if previous and stamp <= previous['time']:
+        return previous
+    reset = bool(previous and (previous['reset_detected']
+                 or charge < previous['charge_kwh'] - COUNTER_EPSILON
+                 or discharge < previous['discharge_kwh'] - COUNTER_EPSILON))
+    return dict(time=stamp, charge_kwh=charge, discharge_kwh=discharge, reset_detected=reset)
+
+
 def weighted_median(values):
     ordered = sorted(values)
     half = sum(weight for _, weight in ordered) / 2
@@ -248,11 +261,25 @@ class BatteryHealth:
             row = db.execute("SELECT value FROM state WHERE key='cursor'").fetchone()
             cursor, old_device, state = json.loads(row[0]) if row else (0, device, None)
             detector = Discharge(state if device == old_device else None)
+            totals_key = 'energy:' + device
+            saved = db.execute('SELECT value FROM state WHERE key=?', (totals_key,)).fetchone()
+            totals = json.loads(saved[0]) if saved else None
             # Page the journal by insertion order to limit locks, RAM and replay cost.
             with journal.connect() as source:
                 records = source.execute(
                     "SELECT id,time,kind,job,data FROM events WHERE id>? ORDER BY id LIMIT 2000",
                     (cursor,)).fetchall()
+                if cursor and not saved:
+                    # Seed installations that already processed the journal before this card existed.
+                    for stamp, raw in source.execute(
+                        """SELECT time,data FROM events WHERE id<=? AND kind IN ('snapshot','decision')
+                           AND json_extract(data, '$.battery_observation_device')=?
+                           AND json_extract(data, '$.battery_health.discharge_kwh') IS NOT NULL
+                           ORDER BY id DESC LIMIT 20""", (cursor, device)):
+                        totals = energy_totals(json.loads(raw), stamp)
+                        if totals is not None:
+                            break
+            original_totals = totals if saved else None
             for cursor, stamp, kind, job, raw in records:
                 if kind not in ('snapshot', 'decision', 'test_sample'):
                     continue
@@ -264,9 +291,12 @@ class BatteryHealth:
                 if job == 'charge-test' or kind == 'test_sample':
                     detector.observe(stamp, {}, config['soh_nominal_kwh'])
                     continue
+                totals = energy_totals(data, stamp, totals)
                 cycle = detector.observe(stamp, data, config['soh_nominal_kwh'])
                 if cycle:
                     self.store_cycle(db, device, cycle)
+            if not saved or totals != original_totals:
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (totals_key, json.dumps(totals)))
             db.execute("INSERT OR REPLACE INTO state VALUES ('cursor',?)",
                        (json.dumps((cursor, device, detector.checkpoint())),))
             return len(records) == 2000
@@ -333,10 +363,15 @@ class BatteryHealth:
         device = device_key(config['expected_serial'])
         with self.connect() as db:
             count = db.execute('SELECT COUNT(*) FROM cycles WHERE device=?', (device,)).fetchone()[0]
+            counters = db.execute('SELECT value FROM state WHERE key=?', ('energy:' + device,)).fetchone()
         now = time.time()
         recent = [row for row in rows if 0 <= now - row['end'] <= 180 * 86400]
         nominal = config['soh_nominal_kwh']
-        return dict(**estimate(recent, nominal), measurements=count,
+        throughput = json.loads(counters[0]) if counters else None
+        if throughput is not None:
+            throughput['equivalent_cycles'] = throughput['discharge_kwh'] / nominal
+            throughput['measured_at'] = iso(throughput.pop('time'))
+        return dict(**estimate(recent, nominal), measurements=count, throughput=throughput,
                     last_measurement=iso(rows[0]['end']) if rows else None,
                     nominal_kwh=nominal, cycles=rows, error=self.error)
 

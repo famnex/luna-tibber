@@ -92,6 +92,14 @@ async function loadBatteryHealth() {
     get('sohcapacity').textContent = value(data.capacity_kwh, ' kWh', 1);
     get('sohloss').textContent = data.loss_kwh == null ? '—'
       : value(data.loss_kwh, ' kWh', 1) + ' · ' + value(data.loss_pct, ' %');
+    const counters = data.throughput;
+    get('sohcycles').textContent = value(counters?.equivalent_cycles, '', 1);
+    get('sohthroughput').textContent = counters
+      ? 'Geladen: ' + value(counters.charge_kwh, ' kWh', 1)
+        + ' · Entladen: ' + value(counters.discharge_kwh, ' kWh', 1)
+        + ' · Stand ' + batteryHealthDate(counters.measured_at)
+        + (counters.reset_detected ? ' · Zählerrückgang erkannt' : '')
+      : 'Kumulierte Batteriezähler noch nicht verfügbar.';
     get('sohcount').textContent = batteryHealthNumber(data.measurements);
     get('sohlast').textContent = data.last_measurement ? batteryHealthDate(data.last_measurement) : '—';
     get('sohquality').textContent = data.reliability;

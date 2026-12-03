@@ -1311,6 +1311,21 @@ fließen nicht in die Hochrechnung ein.
   Temperaturabhängigkeit können die Hochrechnung verschieben. Die App wendet
   keine pauschale Reserve-, Temperatur- oder AC-Wirkungsgradkorrektur an und
   schätzt die nutzbare Kapazität auf Basis der gemeldeten Speicherenergie.
+- Die Karte **Geschätzte Vollzyklen** teilt den letzten kumulierten
+  Entladezähler durch die eingestellte Nennkapazität im Neuzustand. Geladene und
+  entladene kWh sowie der Zeitstempel erscheinen separat. Die beiden
+  Zählerstände werden dabei nicht addiert, da Laden und Entladen denselben
+  Umlauf abbilden. Bei einem beobachteten Zählerrückgang weist die Karte darauf
+  hin und verwendet den zuletzt gemeldeten Stand.
+- Eine zusätzliche PV-Anlage, die nur Hauslast deckt, ändert die Zuordnung der
+  gemessenen Speicherenergie nicht. Sie kann jedoch die Entladung verlangsamen.
+  Lädt sie den Speicher tatsächlich, ist der Energiefluss im Speicherzähler
+  unabhängig von der Quelle sichtbar. Bei der älteren Leistungsintegration
+  können kurze Zwischenladungen zwischen Stichproben unbemerkt bleiben.
+  Der für die Planung konfigurierte Akku-Eigenverbrauch und der
+  Lade-/Entlade-Gesamtwirkungsgrad werden auf die SoH-Schätzung nicht pauschal
+  aufgeschlagen. Eigenverbrauch hinter dem Speicher-Messpunkt kann den
+  geschätzten Wert nach unten verschieben.
 - Gültige Messungen werden dauerhaft in `battery-health.sqlite3` gespeichert.
   Messung und Auswertungsfortschritt werden gemeinsam in einer Transaktion
   geschrieben. Die Statistik zeigt bis zu 500 Messungen, der CSV-Export enthält
