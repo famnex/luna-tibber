@@ -1,7 +1,7 @@
 """Estimate usable capacity from completed, read-only battery observations."""
 
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -9,6 +9,7 @@ import math
 import os
 import sqlite3
 import time
+from zoneinfo import ZoneInfo
 
 DEFAULTS = {
     'soh_nominal_kwh': 10.0,
@@ -231,6 +232,44 @@ def iso(stamp):
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
 
 
+def day_window(day, zone):
+    start = datetime.combine(day, datetime.min.time(), zone)
+    end = datetime.combine(day + timedelta(days=1), datetime.min.time(), zone)
+    return start.timestamp(), end.timestamp()
+
+
+def measurement_result(samples, expected, nominal, end):
+    detector = Discharge()
+    cycles = []
+    counter_count = 0
+    for stamp, raw in samples:
+        data = json.loads(raw)
+        counter_count += energy_totals(data, stamp) is not None
+        cycle = detector.observe(stamp, data, nominal)
+        if cycle:
+            cycles.append(cycle)
+    if detector.previous and end - detector.previous['time'] <= COUNTER_GAP:
+        cycle = detector.finish(nominal)
+        if cycle:
+            cycles.append(cycle)
+    qualified = [cycle for cycle in cycles if cycle['source'] == 'counter' and cycle['quality'] >= .8]
+    coverage = counter_count / expected
+    center = weighted_median([(cycle['capacity_kwh'], cycle['quality']) for cycle in qualified])
+    percentages = [cycle['soh_pct'] for cycle in qualified]
+    if coverage < .8:
+        reason = 'coverage'
+    elif not qualified:
+        reason = 'discharge'
+    elif max(percentages) - min(percentages) > 5:
+        reason = 'spread'
+    else:
+        reason = None
+    return dict(samples=len(samples), counter_samples=counter_count, expected=expected,
+                suitable=len(qualified), reason=reason,
+                capacity_kwh=round(center, 1) if reason is None else None,
+                soh_pct=round(center / nominal * 100) if reason is None else None)
+
+
 class BatteryHealth:
     def __init__(self, folder):
         self.path = folder / 'battery-health.sqlite3'
@@ -245,12 +284,88 @@ class BatteryHealth:
                 device TEXT, start REAL, end REAL, data TEXT NOT NULL,
                 PRIMARY KEY (device, start));
                 CREATE INDEX IF NOT EXISTS cycle_end ON cycles(device, end DESC);
-                CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
+                CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS measurement_days (
+                    device TEXT, day TEXT, start REAL, end REAL, nominal REAL,
+                    manual INTEGER NOT NULL, result TEXT, PRIMARY KEY (device, day));
+                CREATE TABLE IF NOT EXISTS measurement_samples (
+                    device TEXT, day TEXT, bucket INTEGER, time REAL, data TEXT NOT NULL, counter INTEGER,
+                    PRIMARY KEY (device, day, bucket));''')
         os.chmod(self.path, 0o600)
         self.ready = True
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=3)
+
+    def plan_days(self, config, change=None, now=None):
+        self.initialize()
+        now = time.time() if now is None else now
+        zone = ZoneInfo(config['timezone'])
+        today = datetime.fromtimestamp(now, zone).date()
+        device = device_key(config['expected_serial'])
+        if not device:
+            if change is not None:
+                raise ValueError('Für Messtage zuerst den Wechselrichter einrichten.')
+            return False
+        key = 'measurement-month:' + device
+        with self.connect() as db:
+            if change is not None:
+                monthly = change.get('month_day')
+                if type(monthly) is not int or not 0 <= monthly <= 28:
+                    raise ValueError('Ungültiger Monatstag. Wähle 1 bis 28 oder Aus.')
+                manual = change.get('date', '')
+                if manual:
+                    if not isinstance(manual, str) or date.fromisoformat(manual).isoformat() != manual:
+                        raise ValueError('Ungültiges Datum für den Messtag.')
+                    manual = date.fromisoformat(manual)
+                    if not today < manual <= today + timedelta(days=366):
+                        raise ValueError('Wähle einen zukünftigen Kalendertag innerhalb eines Jahres.')
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, str(monthly)))
+                db.execute('DELETE FROM measurement_days WHERE device=? AND start>? AND manual=0',
+                           (device, now))
+                if manual:
+                    start, end = day_window(manual, zone)
+                    db.execute('''INSERT INTO measurement_days VALUES (?,?,?,?,?,1,NULL)
+                                  ON CONFLICT(device,day) DO UPDATE SET manual=1''',
+                               (device, manual.isoformat(), start, end, config['soh_nominal_kwh']))
+            else:
+                row = db.execute('SELECT value FROM state WHERE key=?', (key,)).fetchone()
+                monthly = int(row[0]) if row else 0
+            if monthly:
+                first = today.replace(day=1)
+                following = (first + timedelta(days=32)).replace(day=1)
+                for month in (first, following):
+                    day = month.replace(day=monthly)
+                    start, end = day_window(day, zone)
+                    if start >= now:
+                        db.execute('INSERT OR IGNORE INTO measurement_days VALUES (?,?,?,?,?,0,NULL)',
+                                   (device, day.isoformat(), start, end, config['soh_nominal_kwh']))
+            return db.execute('''SELECT 1 FROM measurement_days
+                                 WHERE device=? AND start<=? AND end>?''', (device, now, now)).fetchone() is not None
+
+    def measurement_days(self, config):
+        device = device_key(config['expected_serial'])
+        with self.connect() as db:
+            setting = db.execute('SELECT value FROM state WHERE key=?', ('measurement-month:' + device,)).fetchone()
+            rows = db.execute('''SELECT day,start,end,result FROM measurement_days WHERE device=?
+                                 ORDER BY CASE WHEN result IS NULL THEN 0 ELSE 1 END,
+                                 CASE WHEN result IS NULL THEN start ELSE -start END LIMIT 24''', (device,))
+            return dict(month_day=int(setting[0]) if setting else 0,
+                        days=[dict(date=day, start=iso(start), end=iso(end), result=json.loads(result) if result else None)
+                              for day, start, end, result in rows])
+
+    def finish_measurement_days(self, config, now=None):
+        device = device_key(config['expected_serial'])
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            days = db.execute('''SELECT day,start,end,nominal FROM measurement_days
+                                 WHERE device=? AND result IS NULL AND end<=?''', (device, now - 60)).fetchall()
+            for day, start, end, nominal in days:
+                samples = db.execute('SELECT time,data FROM measurement_samples WHERE device=? AND day=? ORDER BY bucket',
+                                     (device, day)).fetchall()
+                result = measurement_result(samples, int((end-start)/300), nominal, end)
+                db.execute('UPDATE measurement_days SET result=? WHERE device=? AND day=?',
+                           (json.dumps(result), device, day))
 
     def update(self, journal, config):
         device = device_key(config['expected_serial'])
@@ -280,6 +395,9 @@ class BatteryHealth:
                         if totals is not None:
                             break
             original_totals = totals if saved else None
+            days = db.execute('''SELECT day,start,end FROM measurement_days
+                                 WHERE device=? AND result IS NULL AND start<=? ORDER BY start''',
+                              (device, time.time())).fetchall()
             for cursor, stamp, kind, job, raw in records:
                 if kind not in ('snapshot', 'decision', 'test_sample'):
                     continue
@@ -291,6 +409,15 @@ class BatteryHealth:
                 if job == 'charge-test' or kind == 'test_sample':
                     detector.observe(stamp, {}, config['soh_nominal_kwh'])
                     continue
+                for day, start, end in days:
+                    if start <= stamp < end and finite(data.get('soc'), 0, 100) and finite(data.get('battery_power_w'), -30000, 30000):
+                        db.execute('''INSERT INTO measurement_samples VALUES (?,?,?,?,?,?)
+                                      ON CONFLICT(device,day,bucket) DO UPDATE SET
+                                      time=excluded.time,data=excluded.data,counter=excluded.counter
+                                      WHERE excluded.counter>measurement_samples.counter''',
+                                   (device, day, int((stamp-start)/300), stamp,
+                                    json.dumps({key: data.get(key) for key in ('soc','battery_power_w','battery_health')}),
+                                    int(energy_totals(data, stamp) is not None)))
                 totals = energy_totals(data, stamp, totals)
                 cycle = detector.observe(stamp, data, config['soh_nominal_kwh'])
                 if cycle:
@@ -373,7 +500,7 @@ class BatteryHealth:
             throughput['measured_at'] = iso(throughput.pop('time'))
         return dict(**estimate(recent, nominal), measurements=count, throughput=throughput,
                     last_measurement=iso(rows[0]['end']) if rows else None,
-                    nominal_kwh=nominal, cycles=rows, error=self.error)
+                    nominal_kwh=nominal, cycles=rows, measurement_days=self.measurement_days(config), error=self.error)
 
     def csv(self, config):
         output = io.StringIO()

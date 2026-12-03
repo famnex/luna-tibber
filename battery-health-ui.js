@@ -72,6 +72,41 @@ function drawBatteryHealth() {
   }
 }
 
+function renderMeasurementDays(schedule) {
+  const get = id => document.getElementById(id);
+  get('sohmonthday').value = schedule.month_day;
+  const rows = document.createDocumentFragment();
+  for (const day of schedule.days) {
+    const row = document.createElement('tr');
+    const result = day.result;
+    let status;
+    if (!result) {
+      status = Date.now() < Date.parse(day.start) ? 'Geplant'
+        : Date.now() < Date.parse(day.end) ? 'Messung läuft' : 'Auswertung läuft';
+    } else if (result.soh_pct != null) {
+      status = 'Geschätzt: ' + batteryHealthNumber(result.soh_pct) + ' % · '
+        + batteryHealthNumber(result.capacity_kwh, 1) + ' kWh'
+        + ' · ' + result.suitable + (result.suitable === 1 ? ' geeignete Entladung' : ' geeignete Entladungen');
+    } else {
+      status = {
+        coverage: 'Zu wenige Stichproben mit Batteriezählern',
+        discharge: 'Keine geeignete tiefe Entladung',
+        spread: 'Entladungen weichen zu stark voneinander ab'
+      }[result.reason] || 'Keine Tages-Schätzung verfügbar';
+    }
+    const cells = [day.date.split('-').reverse().join('.'), status,
+      result ? result.counter_samples + ' / ' + result.expected : '—'];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    rows.append(row);
+  }
+  get('sohdayrows').replaceChildren(rows);
+}
+
+
 async function loadBatteryHealth() {
   if (batteryHealthLoading) {
     drawBatteryHealth();
@@ -88,6 +123,7 @@ async function loadBatteryHealth() {
     if (!response.ok) throw new Error();
     const data = await response.json();
     batteryHealthData = data;
+    renderMeasurementDays(data.measurement_days);
     get('sohvalue').textContent = value(data.soh_pct, ' %');
     get('sohcapacity').textContent = value(data.capacity_kwh, ' kWh', 1);
     get('sohloss').textContent = data.loss_kwh == null ? '—'
@@ -147,3 +183,24 @@ async function loadBatteryHealth() {
 
 document.getElementById('sohrefresh').onclick = loadBatteryHealth;
 window.addEventListener('resize', drawBatteryHealth);
+
+document.getElementById('sohdayform').onsubmit = async event => {
+  event.preventDefault();
+  const get = id => document.getElementById(id);
+  const notice = get('sohdaynotice');
+  const button = event.submitter;
+  button.disabled = true;
+  try {
+    await api('battery-health-days', {
+      month_day: Number(get('sohmonthday').value),
+      date: get('sohdaydate').value
+    });
+    get('sohdaydate').value = '';
+    notice.textContent = 'Messtage gespeichert.';
+    await loadBatteryHealth();
+  } catch (error) {
+    notice.textContent = error.message || 'Messtage konnten nicht gespeichert werden.';
+  } finally {
+    button.disabled = false;
+  }
+};

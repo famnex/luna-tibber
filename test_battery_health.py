@@ -203,6 +203,52 @@ class PersistenceTests(unittest.TestCase):
             self.assertIn('Enpal', send.call_args.args[2])
 
 
+class MeasurementDayTests(unittest.TestCase):
+    def test_calendar_window_accounts_for_dst(self):
+        from datetime import date
+        from zoneinfo import ZoneInfo
+        from battery_health import day_window
+        zone = ZoneInfo('Europe/Berlin')
+        for day, expected in [(date(2026, 3, 29), 276), (date(2026, 10, 25), 300)]:
+            start, end = day_window(day, zone)
+            self.assertEqual((end - start) / 300, expected)
+
+    def test_measured_day_preserves_samples_and_reports_only_after_midnight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            config = dict(DEFAULT, expected_serial='unit', timezone='UTC')
+            journal = Journal(folder)
+            health = BatteryHealth(folder)
+            start = datetime(2026, 11, 12, tzinfo=timezone.utc).timestamp()
+            scheduled = health.plan_days(config, {'month_day': 12, 'date': '2026-11-12'}, start - 3600)
+            self.assertFalse(scheduled)
+            self.assertTrue(health.plan_days(config, now=start + 1))
+            for index in range(288):
+                phase = min(100, index) / 100
+                data = sample(100 - 95 * phase, 10 + round(8.2 * phase, 2),
+                              power=-984 if index <= 100 else 0)
+                stamp = datetime.fromtimestamp(start + 300 * index, timezone.utc).isoformat()
+                journal.record(config, dict(data, time=stamp, event='snapshot'))
+            health.update(journal, config)
+            health.finish_measurement_days(config, now=start + 86399)
+            day = next(row for row in health.measurement_days(config)['days'] if row['date'] == '2026-11-12')
+            self.assertIsNone(day['result'])
+            health = BatteryHealth(folder)
+            health.initialize()
+            health.finish_measurement_days(config, now=start + 86461)
+            day = next(row for row in health.measurement_days(config)['days'] if row['date'] == '2026-11-12')
+            self.assertEqual(day['result']['soh_pct'], 86)
+            self.assertEqual(day['result']['counter_samples'], 288)
+            self.assertIsNone(health.summary(config)['soh_pct'])
+
+    def test_coverage_and_no_deep_discharge_are_explicit(self):
+        import json
+        from battery_health import measurement_result
+        self.assertEqual(measurement_result([], 288, 10, 86400)['reason'], 'coverage')
+        rows = [(i * 300, json.dumps(sample(80, 10, power=0))) for i in range(288)]
+        self.assertEqual(measurement_result(rows, 288, 10, 86400)['reason'], 'discharge')
+
+
 class RegisterTests(unittest.IsolatedAsyncioTestCase):
     async def test_optional_reads_keep_counters_when_temperature_is_unavailable(self):
         from huawei_solar import register_names as rn

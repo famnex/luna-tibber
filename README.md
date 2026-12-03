@@ -1339,3 +1339,22 @@ fließen nicht in die Hochrechnung ein.
   Meldung bei bestätigter Verschärfung der Stufe und speichert diese dauerhaft.
   Eine bestätigte Erholung setzt die Warnstufe zurück. Der Enpal-Hinweis
   empfiehlt die Prüfung des Vertrags.
+
+### Passive Messtage
+
+Unter **Statistik → Batteriegesundheit → Messtage** lässt sich ein monatlicher
+Messtag am 1. bis 28. des Monats aktivieren. Der Wert 0 schaltet den monatlichen
+Termin aus. Zusätzlich lassen sich einzelne zukünftige Termine eintragen.
+Die Messung läuft von Mitternacht bis Mitternacht in der konfigurierten
+Zeitzone, am Tag der Zeitumstellung entsprechend über 23 oder 25 Stunden.
+
+LUNA verwendet die vorhandenen passiven Modbus-Abfragen und archiviert je
+fünf Minuten bis zu eine Stichprobe dauerhaft. Stichproben mit beiden
+Batteriezählern haben Vorrang. Bestehende Steuerung und Geräteparameter
+werden für den Messtag nicht verändert. Nach Tagesende erscheint eine
+separate Tages-Schätzung erst bei mindestens 80 Prozent Zählerabdeckung und
+einer ausreichend zuverlässigen Entladung mit mindestens 70 Prozentpunkten
+SoC-Abfall. Bei mehreren geeigneten Entladungen dürfen sich die Ergebnisse
+um höchstens fünf SoH-Prozentpunkte unterscheiden. Fehlende Daten oder ein
+Tag ohne tiefe natürliche Entladung werden entsprechend ausgewiesen. Die
+Tages-Schätzungen verändern die langfristige SoH-Anzeige und Push-Schwellen nicht.

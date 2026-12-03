@@ -223,7 +223,11 @@ class Dashboard:
         while not self.closed.is_set():
             try:
                 config = self.config()
+                if self.battery_health.plan_days(config):
+                    self.hourly_sample()
                 more = self.battery_health.update(self.journal, config)
+                if not more:
+                    self.battery_health.finish_measurement_days(config)
                 self.battery_health.error = ''
                 try:
                     more_legacy = self.battery_health.backfill_legacy(self.journal, config)
@@ -521,6 +525,8 @@ class Dashboard:
                 self.audit_event({'event':'manual_changed','action':name,'orders':rows})
             elif name == 'discharge':
                 raise ValueError('Entladesperren unter Manuell verwalten')
+            elif name == 'battery-health-days':
+                self.battery_health.plan_days(self.config(), change=data)
             elif name == 'settings':
                 self.save_settings(data)
             elif name == 'schedules':
