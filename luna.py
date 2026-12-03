@@ -33,15 +33,17 @@ DEFAULT = {
     "night_start_hour": 0, "night_end_hour": 6,
     "use_start_hour": 6, "use_end_hour": 9, "timezone": "Europe/Berlin",
 }
+from battery_health import DEFAULTS as SOH_DEFAULTS, validate as validate_soh
 from forecast import DEFAULTS as FORECAST_DEFAULTS
 DEFAULT.update(FORECAST_DEFAULTS)
+DEFAULT.update(SOH_DEFAULTS)
 QUERY = '''{ viewer { homes { id appNickname currentSubscription {
  priceInfo(resolution: QUARTER_HOURLY) {
  today { total energy tax startsAt currency } tomorrow { total energy tax startsAt currency }
  } } } } }'''
 
 CONNECTION_KEYS={'host','port','unit_id','expected_serial','username','password','wifi_enabled'}
-PASSIVE_KEYS={'statistics_enabled','push_contact','reserve_soc'} | set(FORECAST_DEFAULTS)
+PASSIVE_KEYS={'statistics_enabled','push_contact','reserve_soc'} | set(FORECAST_DEFAULTS) | set(SOH_DEFAULTS)
 
 def runtime_settings(c,path,target_soc=None):
     """Reload local configuration only; never reconnect or reset a running order."""
@@ -74,6 +76,7 @@ def write_json(path, data):
 def validate(c):
     from forecast import validate as validate_forecast
     validate_forecast(c)
+    validate_soh(c)
     # Legacy configuration key: no fixed application reserve remains.
     c["reserve_soc"] = 0.0
     for key in ("ev_protection_enabled","ev_start_hour","ev_end_hour","morning_buffer_kwh"):c.pop(key,None)
@@ -249,6 +252,27 @@ class Huawei:
             raise ValueError("Seriennummer stimmt nicht mit config.json überein")
         emit("connected", model=self.device.model_name, serial=self.device.serial_number,
              firmware=self.device.firmware_version, software=self.device.software_version)
+    async def battery_health_registers(self, rn):
+        from battery_health import finite
+        groups = (
+            {'charge_kwh': (rn.STORAGE_TOTAL_CHARGE, 0, 42949672),
+             'discharge_kwh': (rn.STORAGE_TOTAL_DISCHARGE, 0, 42949672)},
+            {'temperature_c': (rn.STORAGE_UNIT_1_BATTERY_TEMPERATURE, -40, 80)},
+            {'min_soc': (rn.STORAGE_DISCHARGING_CUTOFF_CAPACITY, 0, 100),
+             'max_soc': (rn.STORAGE_CHARGING_CUTOFF_CAPACITY, 0, 100)},
+        )
+        result = {}
+        for group in groups:
+            try:
+                values = await asyncio.wait_for(self.device.batch_update([v[0] for v in group.values()]), 1)
+            except Exception:
+                continue
+            for key, (register, low, high) in group.items():
+                sample = values.get(register)
+                if sample is not None and finite(sample.value, low, high):
+                    result[key] = sample.value
+        return result
+
     async def snapshot(self):
         from huawei_solar import register_names as rn
         fields = {"soc": rn.STORAGE_STATE_OF_CAPACITY,
@@ -273,6 +297,8 @@ class Huawei:
             self._meter_at=time.time()
             try:
                 if getattr(self,'meter_sample_path',None):write_json(self.meter_sample_path,{'at':self._meter_at})
+                if self.c.get('expected_serial'):
+                    result['battery_health'] = await self.battery_health_registers(rn)
                 fields={'grid_w':rn.POWER_METER_ACTIVE_POWER,'inverter_w':rn.ACTIVE_POWER,
                         'pv_dc_w':rn.INPUT_POWER,'meter_status':rn.METER_STATUS,
                         'import_kwh':rn.GRID_ACCUMULATED_ENERGY,'export_kwh':rn.GRID_EXPORTED_ENERGY,

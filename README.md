@@ -1234,3 +1234,93 @@ bestehenden Abendhinweise, Versandkanäle und Wiederholungssperren bleiben aktiv
 keine prognostizierten Mehrtagespreise in die Hausakku-Regelung eingespeist.
 Die Prognose-Endpunkte lesen ausschließlich Caches und führen keine Netzabfragen
 aus. API-Schlüssel werden nicht in Statusantworten oder Diagnoseexporte aufgenommen.
+
+## Batteriegesundheit
+
+Unter **Statistik → Batteriegesundheit** zeigt LUNA die geschätzte Kapazität des
+Speichers und ihren Verlauf. Unter **Einstellungen → Batteriegesundheit** stehen
+die ursprüngliche Nennkapazität (standardmäßig 10 kWh für den LUNA2000-10-S0) und
+die drei Push-Schwellen (80 %, 75 %, 70 %). Diese Nennkapazität dient der Auswertung
+und ist unabhängig von der für die Smart-Planung eingestellten Kapazität. Die
+vertragliche Referenzlinie im Diagramm entspricht stets 70 % der eingestellten
+Nennkapazität. Ob ein Austauschanspruch besteht, richtet sich nach dem Enpal-Vertrag
+und dessen Nachweisanforderungen.
+
+### Datenquellen
+
+Die Register sind in der von LUNA festgelegten Bibliotheksversion
+`huawei-solar==3.0.7` definiert. Der Treiber liefert bereits skalierte Werte.
+Welche optionalen Werte die installierte Firmware tatsächlich liefert, zeigt sich
+beim Auslesen. Die Funktion fragt nur über die bestehende Verbindung und mit
+begrenzter Wartezeit ab. Der Webdienst nutzt normale Controller-Messungen und
+holt bei Stillstand ungefähr alle fünf Minuten einen vorhandenen Nur-Lese-Snapshot.
+Es werden weder Ladezyklen ausgelöst noch Grenzen oder Kalibrierung geschrieben.
+
+| Quelle | Modbus-Register | Auflösung und Verwendung |
+| --- | --- | --- |
+| Speicher-SoC | 37760 | 0,1 Prozentpunkte, 0–100 % |
+| Speicherleistung | 37765 | 1 W, positiv beim Laden, negativ beim Entladen |
+| Kumulierte Speicherladung und -entladung | 37780 und 37782 | 0,01 kWh, bevorzugte Quelle auf der Speicherseite |
+| Speichertemperatur, Einheit 1 | 37022 | 0,1 °C, optional und stellvertretend für den Speicher |
+| Lade- und Entladegrenze des Speichers | 47081 und 47082 | 0,1 Prozentpunkte, optional und allein lesend |
+| Zeitstempel | Diagnosejournal | Zeit des lokalen Messereignisses mit UTC-Bezug |
+
+Die SOH-Kalibrierungsregister liefern einen Status. Ein offizieller SoH-Prozentwert
+ist für diese Anbindung nicht bestätigt. Netz- und Wechselrichter-AC-Energie
+fließen nicht in die Hochrechnung ein.
+
+### Auswertung und Grenzen
+
+- Ein zusammenhängender Abschnitt endet beim Übergang zum Laden oder nach
+  30 Minuten ohne weiteren SoC-Abfall. Gemessen wird bis zum letzten
+  aufgezeichneten niedrigeren SoC. Zähler- und SoC-Werte werden an denselben
+  Stichproben miteinander verglichen. Zählerrückgänge, widersprüchliche
+  Lade-/Entladeenergie, unplausible SoC-Sprünge und beobachtete Grenzänderungen
+  unterbrechen oder verwerfen den Abschnitt. Bei Zählerdaten sind maximal elf
+  Minuten Abstand zwischen Stichproben zulässig.
+- Aus der abgegebenen Energie geteilt durch den verbrauchten SoC-Anteil folgt
+  die geschätzte Kapazität. Beispiel mit 8,2 kWh für 100 bis 5 % SoC ergibt
+  8,63 kWh und bei 10 kWh Nennkapazität einen geschätzten SoH von 86,3 %.
+  Abschnitte ab 70 Prozentpunkten erhalten das volle Tiefengewicht. Abschnitte
+  von 30 bis unter 70 Prozentpunkten zählen schwächer. Temperaturen außerhalb
+  von 10 bis 35 °C, fehlende Temperaturwerte und mittlere Entladeleistungen
+  außerhalb von 100 bis 4.000 W reduzieren das Gewicht.
+- Der Hintergrunddienst arbeitet beim Start alle noch vorhandenen Rohmessungen
+  aus `diagnostics.sqlite3` schrittweise auf. Das Journal ist auf bis zu sieben
+  Tage begrenzt. Historische Rohdaten ohne Zähler lassen sich bei höchstens
+  90 Sekunden Stichprobenabstand durch trapezförmige Integration der
+  Speicherleistung auswerten. Sie erhalten ein deutlich niedrigeres Gewicht.
+  Ältere Installationen können in `history.sqlite3` bis zu 30 Tage SoC-
+  und Leistungsstichproben aus der früheren Messstatistik enthalten. Die App
+  wertet den Teil vor Beginn der Journalabdeckung einmalig und nur lesend aus.
+  Zusammengefasste Tages- und Planstatistiken reichen für die Hochrechnung nicht
+  aus. Historische Zeilen ohne Gerätezuordnung werden dem erstmals ausgewerteten
+  Wechselrichter zugeordnet. Neue Journalzeilen und Ergebnisse sind an die eingestellte
+  Wechselrichter-Seriennummer gebunden. Bei einem Batterietausch am selben
+  Wechselrichter kann diese Zuordnung allein die Speicher nicht unterscheiden.
+- Der aktuelle Schätzwert nutzt den gewichteten Median von bis zu zwölf
+  abgeschlossenen Messungen aus den letzten 180 Tagen. Sobald darunter
+  mindestens drei Zählermessungen liegen, basiert der Median ausschließlich auf
+  diesen. Weniger als drei Messungen, ein zu geringes Gesamtgewicht oder eine
+  gewichtete Medianabweichung über zehn SoH-Prozentpunkten lassen den aktuellen
+  Schätzwert offen. Kapazität und SoH erscheinen gerundet. Die typische Streuung
+  ist die gewichtete Medianabweichung in Prozentpunkten und bildet systematische
+  Messabweichungen nicht ab.
+- Die SoC-Skala beschreibt den gemeldeten Arbeitsbereich des BMS. Interne,
+  nicht gemeldete Reserven, Umrechnungsverluste, BMS-Kalibrierung und Last- oder
+  Temperaturabhängigkeit können die Hochrechnung verschieben. Die App wendet
+  keine pauschale Reserve-, Temperatur- oder AC-Wirkungsgradkorrektur an und
+  schätzt die nutzbare Kapazität auf Basis der gemeldeten Speicherenergie.
+- Gültige Messungen werden dauerhaft in `battery-health.sqlite3` gespeichert.
+  Messung und Auswertungsfortschritt werden gemeinsam in einer Transaktion
+  geschrieben. Die Statistik zeigt bis zu 500 Messungen, der CSV-Export enthält
+  alle gespeicherten Messungen für das gewählte Gerät einschließlich der pro
+  Messung verwendeten Nennkapazität. Anzeige und Diagramm verwenden die aktuell
+  eingestellte Referenz.
+- Web-Push setzt ein aktives Abonnement voraus. Drei zuverlässige Zählermessungen
+  innerhalb von 90 Tagen mit maximal fünf Prozentpunkten Abstand müssen
+  dieselbe Schwelle um mindestens etwa einen Prozentpunkt unterschreiten.
+  Die jüngste Messung muss höchstens 30 Tage alt sein. Die App sendet eine
+  Meldung bei bestätigter Verschärfung der Stufe und speichert diese dauerhaft.
+  Eine bestätigte Erholung setzt die Warnstufe zurück. Der Enpal-Hinweis
+  empfiehlt die Prüfung des Vertrags.

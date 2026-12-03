@@ -89,3 +89,5 @@ ntfy-events.tmp
 price-addons.json
 energyforecast.json
 .forecast-*
+
+battery-health.sqlite3*

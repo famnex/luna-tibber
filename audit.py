@@ -20,7 +20,7 @@ CONFIG_KEYS=('_consumption_rules','pv_buffer_pct','morning_buffer_pct','diagnosi
  'timezone','smart_discharge_enabled','pv_enabled','pv_factor','pv_kwp','pv_tilt','pv_azimuth','pv_ac_limit_kw')
 EVENT_KEYS=('soc','battery_power_w','battery_status','max_charge_power_w','ac_charge_enabled',
  'eligible','reason','app_charging','price_ct_kwh','economics','watts','minutes','fields',
- 'order_id','orders','error_type','message','note','action','parameters','returncode','live','discharge_confirmation','meter')
+ 'order_id','orders','error_type','message','note','action','parameters','returncode','live','discharge_confirmation','meter','battery_health')
 
 
 def clean(value,secrets=()):
@@ -95,6 +95,9 @@ class Journal:
         stamp=datetime.fromisoformat(event.get('time',datetime.now(timezone.utc).isoformat())).timestamp()
         secrets=tuple(c.get(k) for k in ('password','tibber_token','energyforecast_api_key','expected_serial','host','tibber_home_id'))
         d=clean({k:event[k] for k in EVENT_KEYS if k in event},secrets)
+        if kind in ('snapshot', 'decision', 'test_sample'):
+            from battery_health import device_key
+            d['battery_observation_device'] = device_key(c.get('expected_serial', ''))
         dispatch=event.get('dispatch') or {}
         if dispatch:
             d['dispatch']=clean({k:dispatch.get(k) for k in ('enabled','hold','complete','reason')},secrets)

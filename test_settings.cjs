@@ -14,7 +14,10 @@ const all=[];function visit(node){all.push(node);for(const child of node.childre
 assert.ok(fields.children.every(n=>n.tag==='details'));assert.ok(fields.children.every(n=>n.children[0].tag==='summary'));
 assert.ok(all.some(n=>n.id==='pv-postcode'));
 assert.equal(all.find(n=>n.id==='pv-postcode').name,undefined);
-const helps=all.filter(n=>n.className==='help-button');assert.equal(helps.length,39);
+const helps=all.filter(n=>n.className==='help-button');assert.equal(helps.length,all.filter(node=>node.tag==='input'&&node.name).length);
+const health=fields.children.find(node=>node.children[0].textContent==='Batteriegesundheit');
+assert.deepEqual(health.children[1].children.map(field=>field.children[1].name),
+ ['soh_nominal_kwh','soh_warning_pct','soh_approaching_pct','soh_replacement_pct']);
 for(const help of helps){
  const desc=all.find(n=>n.id===help.attrs['aria-controls']);assert.ok(desc.textContent&&desc.textContent.length>40);
  assert.equal(help.type,'button');assert.equal(desc.hidden,true);help.onclick();assert.equal(desc.hidden,false);assert.equal(help.attrs['aria-expanded'],'true');help.onclick();assert.equal(desc.hidden,true);
@@ -22,7 +25,7 @@ for(const help of helps){
 assert.equal(all.some(n=>n.name==='reserve_soc'),false);
 assert.equal(all.some(n=>n.name==='extra_load_kwh'),false);
 assert.equal(all.find(n=>n.name==='password').type,'password');
-console.log('Settings: help on all 39 fields, touch/keyboard button semantics, no fixed reserve, hidden secrets');
+console.log('Settings: help on all settings fields, touch/keyboard button semantics, no fixed reserve, hidden secrets');
 // Saving submits only edited fields; unchanged connection data and blank secrets stay out.
 const form={},inputs=[{name:'base_load_w',type:'number',value:'700'},{name:'host',type:'text',value:'192.0.2.1'},{name:'password',type:'password',value:''}];
 ctx.$=id=>id==='settingsform'?form:{querySelectorAll:()=>inputs};

@@ -1,0 +1,376 @@
+"""Estimate usable capacity from completed, read-only battery observations."""
+
+import csv
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import math
+import os
+import sqlite3
+import time
+
+DEFAULTS = {
+    'soh_nominal_kwh': 10.0,
+    'soh_warning_pct': 80.0,
+    'soh_approaching_pct': 75.0,
+    'soh_replacement_pct': 70.0,
+}
+THRESHOLDS = ('soh_warning_pct', 'soh_approaching_pct', 'soh_replacement_pct')
+COUNTER_GAP = 660
+POWER_GAP = 90
+IDLE_END = 1800
+CHARGE_W = 50
+COUNTER_STEP = 0.01
+# Allow floating-point representation error around one register step.
+COUNTER_EPSILON = 0.000001
+
+
+def validate(config):
+    for key in ('soh_nominal_kwh', *THRESHOLDS):
+        if not finite(config[key], 1, 100):
+            raise ValueError(f'Ungültiger Wert: {key} (Bereich 1 bis 100)')
+    warning, approaching, replacement = (config[key] for key in THRESHOLDS)
+    if not replacement < approaching < warning:
+        raise ValueError('Die SoH-Warnschwellen müssen absteigend eingestellt sein.')
+
+
+def finite(value, low, high):
+    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+
+
+def device_key(serial):
+    return hashlib.sha256(serial.encode()).hexdigest() if serial else ''
+
+
+def weighted_median(values):
+    ordered = sorted(values)
+    half = sum(weight for _, weight in ordered) / 2
+    total = 0
+    for value, weight in ordered:
+        total += weight
+        if total >= half:
+            return value
+
+
+class Discharge:
+    """One continuous descent, with a durable checkpoint between journal batches."""
+
+    def __init__(self, state=None):
+        self.state = state or {}
+        self.previous = self.state.get('previous')
+        self.active = self.state.get('active')
+        self.counter_seen = self.state.get('counter_seen', False)
+
+    def checkpoint(self):
+        return dict(previous=self.previous, active=self.active, counter_seen=self.counter_seen)
+
+    def observe(self, stamp, data, nominal):
+        soc = data.get('soc')
+        power = data.get('battery_power_w')
+        if not finite(soc, 0, 100) or not finite(power, -30000, 30000):
+            self.previous = self.active = None
+            return None
+        health = data.get('battery_health') or {}
+        charge, discharge = health.get('charge_kwh'), health.get('discharge_kwh')
+        counter = finite(charge, 0, 42949672) and finite(discharge, 0, 42949672)
+        previous = self.previous
+        if previous and stamp <= previous['time']:
+            return None
+        if self.counter_seen and not counter:
+            # Frequent controller samples between counter reads can expose short charging.
+            if power > CHARGE_W:
+                self.previous = None
+                if previous and stamp - previous['time'] <= COUNTER_GAP:
+                    return self.finish(nominal)
+                self.active = None
+            elif previous and soc > previous['soc'] + 0.5:
+                self.previous = self.active = None
+            return None
+        self.counter_seen |= counter
+        sample = dict(time=stamp, soc=soc, power=power, charge=charge, discharge=discharge,
+                      counter=counter, temperature=health.get('temperature_c'),
+                      floor=health.get('min_soc'), ceiling=health.get('max_soc'))
+        self.previous = sample
+        if previous is None or previous['counter'] != counter:
+            self.active = None
+            return None
+        elapsed = stamp - previous['time']
+        if elapsed > (COUNTER_GAP if counter else POWER_GAP):
+            self.active = None
+            return None
+
+        drop = previous['soc'] - soc
+        if counter:
+            charged = charge - previous['charge']
+            energy = discharge - previous['discharge']
+            if min(charged, energy) < -COUNTER_EPSILON or max(charged, energy) > 6000 * elapsed / 3_600_000 + 0.02:
+                self.active = None
+                return None
+            if charged > COUNTER_EPSILON and (energy > COUNTER_EPSILON or drop > 0.5):
+                self.active = None
+                return None
+        else:
+            charged = 0
+            energy = (max(0, -power) + max(0, -previous['power'])) * elapsed / 7_200_000
+
+        for key in ('floor', 'ceiling'):
+            if sample[key] is None:
+                sample[key] = previous[key]
+            elif previous[key] is not None and previous[key] != sample[key]:
+                self.active = None
+                return None
+        if charged > COUNTER_EPSILON or power > CHARGE_W:
+            # End at the last clean endpoint, excluding the transition interval.
+            return self.finish(nominal)
+        if previous['power'] > CHARGE_W or drop < -0.5 or drop > (energy + 0.02) / (nominal * 0.35) * 100 + 1:
+            self.active = None
+            return None
+
+        if self.active is None:
+            if energy < (COUNTER_STEP - COUNTER_EPSILON if counter else COUNTER_EPSILON):
+                return None
+            self.active = dict(start=previous, end=previous, energy=0.0, end_energy=0.0,
+                               temperatures=0.0, temperature_count=0, extreme=False)
+            self.add_temperature(previous['temperature'])
+        active = self.active
+        active['energy'] += max(0, energy)
+        self.add_temperature(sample['temperature'])
+        if soc < active['end']['soc'] - 0.05:
+            active['end'] = sample
+            active['end_energy'] = active['energy']
+            active['end_temperatures'] = active['temperatures']
+            active['end_temperature_count'] = active['temperature_count']
+            active['end_extreme'] = active['extreme']
+        if stamp - active['end']['time'] >= IDLE_END:
+            return self.finish(nominal)
+        return None
+
+    def add_temperature(self, temperature):
+        if finite(temperature, -40, 80):
+            self.active['temperatures'] += temperature
+            self.active['temperature_count'] += 1
+            self.active['extreme'] |= not 10 <= temperature <= 35
+
+    def finish(self, nominal):
+        active, self.active = self.active, None
+        if not active:
+            return None
+        start, end = active['start'], active['end']
+        drop = start['soc'] - end['soc']
+        energy = active['end_energy']
+        if drop < 30:
+            return None
+        capacity = energy / (drop / 100)
+        if not 0.35 * nominal <= capacity <= 1.2 * nominal:
+            return None
+        average_w = energy * 3_600_000 / (end['time'] - start['time'])
+        count = active['end_temperature_count']
+        # Missing temperature allows confirmation, extreme temperatures do not.
+        quality = 1.0 if drop >= 70 else min(0.79, (drop / 70) ** 2)
+        if not start['counter']:
+            quality *= 0.45
+        if active['end_extreme'] or not 100 <= average_w <= 4000:
+            quality *= 0.6
+        if not count:
+            quality *= 0.85
+        return dict(start=start['time'], end=end['time'], start_soc=start['soc'], end_soc=end['soc'],
+                    energy_kwh=energy, capacity_kwh=capacity, soh_pct=capacity / nominal * 100,
+                    nominal_kwh=nominal, quality=quality, source='counter' if start['counter'] else 'power',
+                    temperature_c=active['end_temperatures'] / count if count else None,
+                    average_w=average_w, min_soc=start['floor'], max_soc=start['ceiling'])
+
+
+def estimate(rows, nominal):
+    # Limit the current estimate to recent cycles and prefer counter measurements.
+    recent = rows[:12]
+    counters = [row for row in recent if row['source'] == 'counter']
+    used = counters if len(counters) >= 3 else recent
+    values = [(row['capacity_kwh'], row['quality']) for row in used]
+    center = weighted_median(values)
+    spread = weighted_median([(abs(value - center), weight) for value, weight in values])
+    weight = sum(w for _, w in values)
+    enough = len(used) >= 3 and weight >= 1 and spread <= nominal * 0.1
+    strong = sum(row['quality'] >= 0.8 for row in counters)
+    return dict(capacity_kwh=round(center, 1) if enough else None,
+                soh_pct=round(center / nominal * 100) if enough else None,
+                loss_kwh=round(max(0, nominal - center), 1) if enough else None,
+                loss_pct=round(max(0, 100 - center / nominal * 100)) if enough else None,
+                spread_pct=round(spread / nominal * 100, 1) if len(used) >= 2 else None,
+                reliability=('hoch' if strong >= 3 and spread <= nominal * 0.05 else 'eingeschränkt')
+                if enough else 'unzureichend')
+
+
+def confirmed_level(rows, config, now):
+    latest = [row for row in rows
+              if row['source'] == 'counter' and row['quality'] >= 0.8
+              and 0 <= now - row['end'] <= 90 * 86400][:3]
+    if len(latest) < 3 or now - latest[0]['end'] > 30 * 86400:
+        return None
+    values = [row['capacity_kwh'] / config['soh_nominal_kwh'] * 100 for row in latest]
+    if max(values) - min(values) > 5:
+        return None
+    # Keep a margin for register quantization and approximation at the thresholds.
+    return sum(max(values) + 1 < config[key] for key in THRESHOLDS)
+
+
+def iso(stamp):
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+
+
+class BatteryHealth:
+    def __init__(self, folder):
+        self.path = folder / 'battery-health.sqlite3'
+        self.error = ''
+        self.ready = False
+
+    def initialize(self):
+        if self.ready:
+            return
+        with self.connect() as db:
+            db.executescript('''CREATE TABLE IF NOT EXISTS cycles (
+                device TEXT, start REAL, end REAL, data TEXT NOT NULL,
+                PRIMARY KEY (device, start));
+                CREATE INDEX IF NOT EXISTS cycle_end ON cycles(device, end DESC);
+                CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
+        os.chmod(self.path, 0o600)
+        self.ready = True
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=3)
+
+    def update(self, journal, config):
+        device = device_key(config['expected_serial'])
+        if not device:
+            return
+        self.initialize()
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM state WHERE key='cursor'").fetchone()
+            cursor, old_device, state = json.loads(row[0]) if row else (0, device, None)
+            detector = Discharge(state if device == old_device else None)
+            # Page the journal by insertion order to limit locks, RAM and replay cost.
+            with journal.connect() as source:
+                records = source.execute(
+                    "SELECT id,time,kind,job,data FROM events WHERE id>? ORDER BY id LIMIT 2000",
+                    (cursor,)).fetchall()
+            for cursor, stamp, kind, job, raw in records:
+                if kind not in ('snapshot', 'decision', 'test_sample'):
+                    continue
+                data = json.loads(raw)
+                recorded_device = data.get('battery_observation_device', device)
+                if recorded_device != device:
+                    detector = Discharge()
+                    continue
+                if job == 'charge-test' or kind == 'test_sample':
+                    detector.observe(stamp, {}, config['soh_nominal_kwh'])
+                    continue
+                cycle = detector.observe(stamp, data, config['soh_nominal_kwh'])
+                if cycle:
+                    self.store_cycle(db, device, cycle)
+            db.execute("INSERT OR REPLACE INTO state VALUES ('cursor',?)",
+                       (json.dumps((cursor, device, detector.checkpoint())),))
+            return len(records) == 2000
+
+    def backfill_legacy(self, journal, config):
+        """Read the pre-journal archive once, without reusing overlapping samples."""
+        device = device_key(config['expected_serial'])
+        archive = self.path.with_name('history.sqlite3')
+        if not device or not archive.is_file():
+            return False
+        self.initialize()
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM state WHERE key='legacy'").fetchone()
+            if row:
+                owner, cursor, end, state, done = json.loads(row[0])
+                if done or owner != device:
+                    return False
+            else:
+                with journal.connect() as source:
+                    earliest = source.execute(
+                        "SELECT MIN(time) FROM events WHERE kind IN ('snapshot','decision','test_sample')"
+                    ).fetchone()[0]
+                first_cycle = db.execute('SELECT MIN(start) FROM cycles WHERE device=?', (device,)).fetchone()[0]
+                end = min(stamp for stamp in (earliest, first_cycle, time.time()) if stamp is not None)
+                cursor, state = 0, None
+
+            with sqlite3.connect(archive.resolve().as_uri() + '?mode=ro', uri=True, timeout=1) as source:
+                tables = {name for (name,) in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'samples' not in tables:
+                    return False
+                if 'state' in tables:
+                    model = source.execute('SELECT data FROM state WHERE id=1').fetchone()
+                    settings = json.loads(model[0]).get('model') if model else None
+                    if settings and settings[0] and device_key(settings[0]) != device:
+                        return False
+                records = source.execute(
+                    'SELECT time,soc,power FROM samples WHERE time>? AND time<? ORDER BY time LIMIT 2000',
+                    (cursor, end)).fetchall()
+
+            detector = Discharge(state)
+            for cursor, soc, power in records:
+                cycle = detector.observe(cursor, {'soc': soc, 'battery_power_w': power}, config['soh_nominal_kwh'])
+                if cycle:
+                    self.store_cycle(db, device, cycle)
+            done = len(records) < 2000
+            db.execute("INSERT OR REPLACE INTO state VALUES ('legacy',?)",
+                       (json.dumps((device, cursor, end, detector.checkpoint(), done)),))
+            return not done
+
+    @staticmethod
+    def store_cycle(db, device, cycle):
+        db.execute('INSERT OR IGNORE INTO cycles VALUES (?,?,?,?)',
+                   (device, cycle['start'], cycle['end'], json.dumps(cycle)))
+
+    def rows(self, config, limit=-1):
+        self.initialize()
+        device = device_key(config['expected_serial'])
+        with self.connect() as db:
+            return [json.loads(raw) for (raw,) in db.execute(
+                'SELECT data FROM cycles WHERE device=? ORDER BY end DESC LIMIT ?', (device, limit))]
+
+    def summary(self, config):
+        rows = self.rows(config, 500)
+        device = device_key(config['expected_serial'])
+        with self.connect() as db:
+            count = db.execute('SELECT COUNT(*) FROM cycles WHERE device=?', (device,)).fetchone()[0]
+        now = time.time()
+        recent = [row for row in rows if 0 <= now - row['end'] <= 180 * 86400]
+        nominal = config['soh_nominal_kwh']
+        return dict(**estimate(recent, nominal), measurements=count,
+                    last_measurement=iso(rows[0]['end']) if rows else None,
+                    nominal_kwh=nominal, cycles=rows, error=self.error)
+
+    def csv(self, config):
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(['Beginn (UTC)', 'Ende (UTC)', 'Start-SoC (%)', 'End-SoC (%)', 'Entladeenergie (kWh)',
+                         'Kapazität geschätzt (kWh)', 'SoH geschätzt (%)', 'Nennkapazität (kWh)',
+                         'Messqualität (0–1)', 'Energiequelle', 'Temperatur (°C)', 'Mittlere Leistung (W)',
+                         'Geräte-Untergrenze (%)', 'Geräte-Obergrenze (%)'])
+        keys = ('start_soc', 'end_soc', 'energy_kwh', 'capacity_kwh', 'soh_pct', 'nominal_kwh', 'quality',
+                'source', 'temperature_c', 'average_w', 'min_soc', 'max_soc')
+        for row in self.rows(config):
+            writer.writerow([iso(row['start']), iso(row['end']), *[row[key] for key in keys]])
+        return output.getvalue().encode('utf-8-sig')
+
+    def warn(self, config, send, now=None):
+        level = confirmed_level(self.rows(config, 100), config, time.time() if now is None else now)
+        if level is None:
+            return
+        # Persist the confirmed severity across restarts. A confirmed recovery can re-arm it.
+        key = 'warning:' + device_key(config['expected_serial'])
+        with self.connect() as db:
+            previous = db.execute('SELECT value FROM state WHERE key=?', (key,)).fetchone()
+            old_level = int(previous[0]) if previous else 0
+            if level > old_level:
+                threshold = config[THRESHOLDS[level - 1]]
+                message = (
+                    'Mehrere Messungen bestätigen die Unterschreitung der Hinweisschwelle.',
+                    'Mehrere Messungen zeigen eine Annäherung an die vertragliche Austauschgrenze.',
+                    'Bitte prüfe anhand deines Enpal-Vertrags, ob ein Austauschanspruch bestehen könnte.',
+                )[level - 1]
+                if not send('soh-' + str(level), 'LUNA · Batteriegesundheit',
+                            f'Geschätzter SoH unter {threshold:g} %. {message}'):
+                    return
+            if level != old_level:
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, str(level)))

@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -185,6 +186,8 @@ class Dashboard:
         self.forecast=Forecast(folder)
         from audit import Journal
         self.journal=Journal(folder)
+        from battery_health import BatteryHealth
+        self.battery_health = BatteryHealth(folder)
         self.notifications=Notifications(folder,start_worker=start_worker)
         from whatsapp import WhatsApp
         from car_notifications import CarNotifier
@@ -206,6 +209,7 @@ class Dashboard:
             threading.Thread(target=self.vehicle_probe.worker,args=(self.closed,),daemon=True).start()
             threading.Thread(target=self.car_context.worker,args=(self.closed,self.config,lambda:self.price_data),daemon=True).start()
             threading.Thread(target=self.backfill_grid_costs,daemon=True).start()
+            threading.Thread(target=self.battery_health_worker,daemon=True).start()
             threading.Thread(target=self.car_notifier.worker,daemon=True).start()
             threading.Thread(target=self.worker,daemon=True).start()
             threading.Thread(target=self.price_worker,daemon=True).start()
@@ -214,6 +218,29 @@ class Dashboard:
     def backfill_grid_costs(self):
         try:self.grid_costs.backfill(self.config())
         except Exception:self.events.append({'event':'statistics_error','message':'Historische Bezugskosten konnten nicht ergänzt werden; erneuter Versuch beim nächsten Start.'})
+
+    def battery_health_worker(self):
+        while not self.closed.is_set():
+            try:
+                config = self.config()
+                more = self.battery_health.update(self.journal, config)
+                self.battery_health.error = ''
+                try:
+                    more_legacy = self.battery_health.backfill_legacy(self.journal, config)
+                except (OSError, sqlite3.Error, ValueError):
+                    more_legacy = False
+                    self.battery_health.error = 'Das ältere Messarchiv konnte nicht rückwirkend ausgewertet werden.'
+                if more or more_legacy:
+                    if self.closed.wait(0.1):
+                        return
+                    continue
+                contact = config['push_contact']
+                if contact and self.notifications.available:
+                    self.battery_health.warn(config, lambda key, title, body:
+                        self.notifications.emit(key, title, body, 'mailto:' + contact))
+            except Exception:
+                self.battery_health.error = 'Batteriemessungen konnten vorübergehend nicht ausgewertet werden.'
+            self.closed.wait(60)
 
     def audit_event(self,event,job=None,mode=None):
         try:self.grid_costs.record(self.config(),event,self.price_data)
@@ -715,14 +742,13 @@ class Dashboard:
                         else:self.price_failed_since=None
             self.closed.wait(10)
     def hourly_sample(self):
-        # Low-frequency history collection also with a closed browser. Controller
-        # telemetry takes precedence; failed reads retry no faster than five minutes.
+        # Reuse controller telemetry and limit background reads to once per five minutes.
         with self.lock:
             if self.proc or self.update_preparing or updater.busy(self.folder):return
             stamp=self.telemetry.get('time');soc=self.telemetry.get('soc')
             try:age=(datetime.now(timezone.utc)-datetime.fromisoformat(stamp)).total_seconds()
             except (ValueError,TypeError):age=3600
-            if type(soc) in (int,float) and 0<=soc<=100 and 0<=age<3600:return
+            if type(soc) in (int,float) and 0<=soc<=100 and 0<=age<300:return
             if time.monotonic()-self.hourly_sample_at<300:return
             if not self.config_path.exists() or not self.config().get('expected_serial'):return
             self.hourly_sample_at=time.monotonic()
@@ -917,6 +943,7 @@ class Handler(BaseHTTPRequestHandler):
         static = {'/':('web.html','text/html; charset=utf-8'),'/app.js':('app.js','application/javascript'),'/style.css':('style.css','text/css')}
         static['/cars-ui.js']=('cars-ui.js','application/javascript')
         static['/whatsapp-ui.js']=('whatsapp-ui.js','application/javascript')
+        static['/battery-health-ui.js']=('battery-health-ui.js','application/javascript')
         static['/ntfy-ui.js']=('ntfy-ui.js','application/javascript')
         static['/cars-ui.css']=('cars-ui.css','text/css')
         static['/car-id3.webp']=('car-id3.webp','image/webp')
@@ -989,6 +1016,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200,journal.entries(hours,before,query.get('all',['0'])[0]=='1'))
         if self.path=='/api/grid-costs':
             return self.send(200,self.server.app.grid_costs.summary(self.server.app.config()))
+        if self.path in ('/api/battery-health', '/api/battery-health.csv'):
+            app = self.server.app
+            config = app.config()
+            try:
+                if self.path.endswith('.csv'):
+                    return self.send(200, app.battery_health.csv(config), 'text/csv; charset=utf-8',
+                                     filename='luna-batteriegesundheit.csv')
+                return self.send(200, app.battery_health.summary(config))
+            except (OSError, sqlite3.Error):
+                return self.send(503, {'error': 'Batteriemessungen sind vorübergehend nicht verfügbar.'})
         if self.path=='/api/history':
             return self.send(200,self.server.app.history.summary(self.server.app.config()))
         if self.path in ('/api/status','/api/status?fast=1'):
