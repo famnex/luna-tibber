@@ -19,6 +19,10 @@ DEFAULTS = {
 }
 THRESHOLDS = ('soh_warning_pct', 'soh_approaching_pct', 'soh_replacement_pct')
 COUNTER_GAP = 660
+DAY_COUNTER_GAP = 960
+DAY_MIN_DROP = 20
+DAY_TOTAL_DROP = 45
+DAY_RESULT_VERSION = 2
 POWER_GAP = 90
 IDLE_END = 1800
 CHARGE_W = 50
@@ -67,10 +71,16 @@ def weighted_median(values):
             return value
 
 
+def discharge_depth_weight(drop):
+    return 1.0 if drop >= 70 else min(0.79, (drop / 70) ** 2)
+
+
 class Discharge:
     """One continuous descent, with a durable checkpoint between journal batches."""
 
-    def __init__(self, state=None):
+    def __init__(self, state=None, *, measurement_day=False):
+        self.measurement_day = measurement_day
+        self.counter_gap = DAY_COUNTER_GAP if measurement_day else COUNTER_GAP
         self.state = state or {}
         self.previous = self.state.get('previous')
         self.active = self.state.get('active')
@@ -95,11 +105,12 @@ class Discharge:
             # Frequent controller samples between counter reads can expose short charging.
             if power > CHARGE_W:
                 self.previous = None
-                if previous and stamp - previous['time'] <= COUNTER_GAP:
+                if previous and stamp - previous['time'] <= self.counter_gap:
                     return self.finish(nominal)
                 self.active = None
             elif previous and soc > previous['soc'] + 0.5:
-                self.previous = self.active = None
+                self.previous = None
+                return self.break_segment(nominal)
             return None
         self.counter_seen |= counter
         sample = dict(time=stamp, soc=soc, power=power, charge=charge, discharge=discharge,
@@ -107,23 +118,19 @@ class Discharge:
                       floor=health.get('min_soc'), ceiling=health.get('max_soc'))
         self.previous = sample
         if previous is None or previous['counter'] != counter:
-            self.active = None
-            return None
+            return self.break_segment(nominal)
         elapsed = stamp - previous['time']
-        if elapsed > (COUNTER_GAP if counter else POWER_GAP):
-            self.active = None
-            return None
+        if elapsed > (self.counter_gap if counter else POWER_GAP):
+            return self.break_segment(nominal)
 
         drop = previous['soc'] - soc
         if counter:
             charged = charge - previous['charge']
             energy = discharge - previous['discharge']
             if min(charged, energy) < -COUNTER_EPSILON or max(charged, energy) > 6000 * elapsed / 3_600_000 + 0.02:
-                self.active = None
-                return None
+                return self.break_segment(nominal)
             if charged > COUNTER_EPSILON and (energy > COUNTER_EPSILON or drop > 0.5):
-                self.active = None
-                return None
+                return self.break_segment(nominal)
         else:
             charged = 0
             energy = (max(0, -power) + max(0, -previous['power'])) * elapsed / 7_200_000
@@ -132,14 +139,12 @@ class Discharge:
             if sample[key] is None:
                 sample[key] = previous[key]
             elif previous[key] is not None and previous[key] != sample[key]:
-                self.active = None
-                return None
+                return self.break_segment(nominal)
         if charged > COUNTER_EPSILON or power > CHARGE_W:
             # End at the last clean endpoint, excluding the transition interval.
             return self.finish(nominal)
         if previous['power'] > CHARGE_W or drop < -0.5 or drop > (energy + 0.02) / (nominal * 0.35) * 100 + 1:
-            self.active = None
-            return None
+            return self.break_segment(nominal)
 
         if self.active is None:
             if energy < (COUNTER_STEP - COUNTER_EPSILON if counter else COUNTER_EPSILON):
@@ -160,6 +165,13 @@ class Discharge:
             return self.finish(nominal)
         return None
 
+    def break_segment(self, nominal):
+        # A bad interval breaks continuity. A messtag can retain the verified prefix.
+        if self.measurement_day:
+            return self.finish(nominal)
+        self.active = None
+        return None
+
     def add_temperature(self, temperature):
         if finite(temperature, -40, 80):
             self.active['temperatures'] += temperature
@@ -173,7 +185,7 @@ class Discharge:
         start, end = active['start'], active['end']
         drop = start['soc'] - end['soc']
         energy = active['end_energy']
-        if drop < 30:
+        if drop < (DAY_MIN_DROP if self.measurement_day else 30):
             return None
         capacity = energy / (drop / 100)
         if not 0.35 * nominal <= capacity <= 1.2 * nominal:
@@ -181,7 +193,7 @@ class Discharge:
         average_w = energy * 3_600_000 / (end['time'] - start['time'])
         count = active['end_temperature_count']
         # Missing temperature allows confirmation, extreme temperatures do not.
-        quality = 1.0 if drop >= 70 else min(0.79, (drop / 70) ** 2)
+        quality = discharge_depth_weight(drop)
         if not start['counter']:
             quality *= 0.45
         if active['end_extreme'] or not 100 <= average_w <= 4000:
@@ -239,7 +251,7 @@ def day_window(day, zone):
 
 
 def measurement_result(samples, expected, nominal, end):
-    detector = Discharge()
+    detector = Discharge(measurement_day=True)
     cycles = []
     counter_count = 0
     for stamp, raw in samples:
@@ -248,23 +260,31 @@ def measurement_result(samples, expected, nominal, end):
         cycle = detector.observe(stamp, data, nominal)
         if cycle:
             cycles.append(cycle)
-    if detector.previous and end - detector.previous['time'] <= COUNTER_GAP:
+    if detector.previous and end - detector.previous['time'] <= DAY_COUNTER_GAP:
         cycle = detector.finish(nominal)
         if cycle:
             cycles.append(cycle)
-    qualified = [cycle for cycle in cycles if cycle['source'] == 'counter' and cycle['quality'] >= .8]
+    qualified = []
+    total_drop = 0
+    for cycle in cycles:
+        drop = cycle['start_soc'] - cycle['end_soc']
+        depth_weight = discharge_depth_weight(drop)
+        if cycle['source'] == 'counter' and cycle['quality'] >= .8 * depth_weight:
+            qualified.append(cycle)
+            total_drop += drop
     coverage = counter_count / expected
     center = weighted_median([(cycle['capacity_kwh'], cycle['quality']) for cycle in qualified])
     percentages = [cycle['soh_pct'] for cycle in qualified]
     if coverage < .8:
         reason = 'coverage'
-    elif not qualified:
+    elif total_drop < DAY_TOTAL_DROP:
         reason = 'discharge'
-    elif max(percentages) - min(percentages) > 5:
+    elif max(percentages) - min(percentages) > 8:
         reason = 'spread'
     else:
         reason = None
-    return dict(samples=len(samples), counter_samples=counter_count, expected=expected,
+    return dict(version=DAY_RESULT_VERSION, samples=len(samples), counter_samples=counter_count, expected=expected,
+                total_drop=round(total_drop, 1),
                 suitable=len(qualified), reason=reason,
                 capacity_kwh=round(center, 1) if reason is None else None,
                 soh_pct=round(center / nominal * 100) if reason is None else None)
@@ -359,7 +379,9 @@ class BatteryHealth:
         now = time.time() if now is None else now
         with self.connect() as db:
             days = db.execute('''SELECT day,start,end,nominal FROM measurement_days
-                                 WHERE device=? AND result IS NULL AND end<=?''', (device, now - 60)).fetchall()
+                                 WHERE device=? AND end<=?
+                                 AND COALESCE(json_extract(result, '$.version'), 0) < ?''',
+                              (device, now - 60, DAY_RESULT_VERSION)).fetchall()
             for day, start, end, nominal in days:
                 samples = db.execute('SELECT time,data FROM measurement_samples WHERE device=? AND day=? ORDER BY bucket',
                                      (device, day)).fetchall()

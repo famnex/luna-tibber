@@ -90,7 +90,8 @@ function renderMeasurementDays(schedule) {
     } else {
       status = {
         coverage: 'Zu wenige Stichproben mit Batteriezählern',
-        discharge: 'Keine geeignete tiefe Entladung',
+        discharge: result.total_drop == null ? 'Keine geeignete tiefe Entladung'
+          : 'Nur ' + batteryHealthNumber(result.total_drop, 1) + ' von 45 nötigen SoC-Punkten in geeigneten Entladungen',
         spread: 'Entladungen weichen zu stark voneinander ab'
       }[result.reason] || 'Keine Tages-Schätzung verfügbar';
     }

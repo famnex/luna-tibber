@@ -254,3 +254,11 @@ input[type=datetime-local]::-webkit-date-and-time-value{text-align:left}
 }
 #batteryhealth dt { font-weight: 600; }
 #batteryhealth dd { margin: 0; }
+
+#sohdaytable th, #sohdaytable td {
+  white-space: normal;
+  text-align: left;
+}
+#sohdaytable td:first-child, #sohdaytable td:last-child {
+  white-space: nowrap;
+}

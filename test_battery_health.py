@@ -239,7 +239,32 @@ class MeasurementDayTests(unittest.TestCase):
             day = next(row for row in health.measurement_days(config)['days'] if row['date'] == '2026-11-12')
             self.assertEqual(day['result']['soh_pct'], 86)
             self.assertEqual(day['result']['counter_samples'], 288)
+            with health.connect() as db:
+                db.execute("UPDATE measurement_days SET result=? WHERE day='2026-11-12'",
+                           ('{"reason":"discharge"}',))
+            health.finish_measurement_days(config, now=start + 86500)
+            updated = next(row for row in health.measurement_days(config)['days'] if row['date'] == '2026-11-12')
+            self.assertEqual(updated['result']['soh_pct'], 86)
             self.assertIsNone(health.summary(config)['soh_pct'])
+
+    def test_combines_partial_discharges_with_two_missing_slots(self):
+        import json
+        from battery_health import measurement_result
+        rows = []
+        for i in range(288):
+            if i in (10, 11):
+                continue
+            if i <= 25:
+                data = sample(80-i, 10 + i*.08)
+            elif i == 26:
+                data = sample(80, 12, .4, power=3000)
+            else:
+                steps = min(i-27, 25)
+                data = sample(80-steps, 12 + steps*.08, .4, power=-960 if i <= 52 else 0)
+            rows.append((i*300, json.dumps(data)))
+        result = measurement_result(rows, 288, 10, 86400)
+        self.assertEqual((result['soh_pct'], result['suitable'], result['total_drop']), (80, 2, 50))
+        self.assertEqual(result['counter_samples'], 286)
 
     def test_coverage_and_no_deep_discharge_are_explicit(self):
         import json

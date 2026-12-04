@@ -1353,8 +1353,12 @@ fünf Minuten bis zu eine Stichprobe dauerhaft. Stichproben mit beiden
 Batteriezählern haben Vorrang. Bestehende Steuerung und Geräteparameter
 werden für den Messtag nicht verändert. Nach Tagesende erscheint eine
 separate Tages-Schätzung erst bei mindestens 80 Prozent Zählerabdeckung und
-einer ausreichend zuverlässigen Entladung mit mindestens 70 Prozentpunkten
-SoC-Abfall. Bei mehreren geeigneten Entladungen dürfen sich die Ergebnisse
-um höchstens fünf SoH-Prozentpunkte unterscheiden. Fehlende Daten oder ein
-Tag ohne tiefe natürliche Entladung werden entsprechend ausgewiesen. Die
+zusammen mindestens 45 SoC-Prozentpunkten aus geeigneten Entladungen.
+Jeder Abschnitt muss mindestens 20 Prozentpunkte umfassen. Mehrere Abschnitte
+dürfen höchstens acht SoH-Prozentpunkte auseinanderliegen. Abstände bis
+16 Minuten können überbrückt werden, wenn beide Zählerstände und der SoC
+konsistent sind. Gegenläufige Energieflüsse und Zählerrückgänge trennen die
+Abschnitte. Fehlende Daten oder zu wenig auswertbarer SoC-Abfall werden
+entsprechend ausgewiesen. Gespeicherte Messtage werden nach einem
+Algorithmus-Update erneut ausgewertet. Die
 Tages-Schätzungen verändern die langfristige SoH-Anzeige und Push-Schwellen nicht.
